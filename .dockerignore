@@ -1,0 +1,7 @@
+.git
+node_modules
+secrets
+backups
+files
+test
+docs

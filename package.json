@@ -1,0 +1,13 @@
+{
+  "name": "waypoint",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Private, single-owner job search portal",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "test": "node --test 'test/unit/*.test.mjs'",
+    "test:db": "node --test 'test/db/*.test.mjs'"
+  },
+  "dependencies": { "pg": "8.23.1" }
+}

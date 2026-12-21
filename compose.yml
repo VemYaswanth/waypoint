@@ -1,0 +1,157 @@
+# Waypoint: a private job portal. Only the web service has an address, on this machine's loopback.
+#
+#   web       portal and API          no AI, no Gmail access
+#   worker    searches and compares   no mail, no approvals
+#   codex     official Codex CLI      no database at all
+#   delivery  Gmail                   the only service with mail credentials
+#
+# Subnets are fixed because Docker's automatic address pools are used up on this host.
+name: waypoint
+
+x-app: &app
+  image: waypoint:local
+  build: .
+  user: "1000:1000"
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  logging: { driver: json-file, options: { max-size: "5m", max-file: "3" } }
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    mem_limit: 384m
+    shm_size: 64m
+    networks: [data]
+    environment:
+      POSTGRES_DB: waypoint
+      POSTGRES_PASSWORD_FILE: /run/waypoint/db-admin
+    volumes:
+      - db:/var/lib/postgresql/data
+      - ./secrets/db-admin:/run/waypoint/db-admin:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "waypoint"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    logging: { driver: json-file, options: { max-size: "5m", max-file: "3" } }
+
+  migrate:
+    <<: *app
+    restart: "no"
+    command: ["node", "server/migrate.mjs"]
+    mem_limit: 128m
+    networks: [data]
+    environment: { DB_USER: postgres, DB_PASSWORD_FILE: /run/waypoint/db-admin, SECRETS_DIR: /run/waypoint }
+    volumes:
+      - ./secrets/db-admin:/run/waypoint/db-admin:ro
+      - ./secrets/db-web:/run/waypoint/db-web:ro
+      - ./secrets/db-worker:/run/waypoint/db-worker:ro
+      - ./secrets/db-delivery:/run/waypoint/db-delivery:ro
+      - ./secrets/db-backup:/run/waypoint/db-backup:ro
+    depends_on: { db: { condition: service_healthy } }
+
+  web:
+    <<: *app
+    mem_limit: 256m
+    networks: [data, front]
+    ports: ["127.0.0.1:3190:3190"]
+    environment:
+      DB_USER: waypoint_web
+      DB_PASSWORD_FILE: /run/waypoint/db-web
+      SECRETS_DIR: /run/waypoint
+      PUBLIC_URL: ${PUBLIC_URL:-http://127.0.0.1:3190}
+      OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-waypoint}
+      OIDC_SUBJECTS: ${OIDC_SUBJECTS:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+    volumes:
+      - ./secrets/db-web:/run/waypoint/db-web:ro
+      - ./secrets/owner-password:/run/waypoint/owner-password:ro
+      - ./secrets/oidc-client-secret:/run/waypoint/oidc-client-secret:ro
+      - ./files:/files
+    depends_on: { migrate: { condition: service_completed_successfully } }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3190/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  worker:
+    <<: *app
+    command: ["node", "server/worker.mjs"]
+    mem_limit: 512m
+    networks: [data, ai, out]
+    environment: { DB_USER: waypoint_worker, DB_PASSWORD_FILE: /run/waypoint/db-worker, CODEX_URL: "http://codex:7000" }
+    volumes:
+      - ./secrets/db-worker:/run/waypoint/db-worker:ro
+      - ./secrets/gemini-key:/run/waypoint/gemini-key:ro
+      - ./secrets/codex-token:/run/waypoint/codex-token:ro
+    depends_on: { migrate: { condition: service_completed_successfully } }
+
+  codex:
+    image: waypoint-codex:local
+    build: { context: ., dockerfile: Dockerfile.codex }
+    user: "1000:1000"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 256
+    mem_limit: 768m
+    restart: unless-stopped
+    networks: [ai, codex_out]
+    volumes:
+      - codex:/home/node/.codex
+      - ./secrets/codex-token:/run/waypoint/codex-token:ro
+    logging: { driver: json-file, options: { max-size: "5m", max-file: "3" } }
+
+  delivery:
+    <<: *app
+    command: ["node", "server/delivery.mjs"]
+    mem_limit: 256m
+    networks: [data, out]
+    environment:
+      DB_USER: waypoint_delivery
+      DB_PASSWORD_FILE: /run/waypoint/db-delivery
+      SECRETS_DIR: /run/waypoint
+      PUBLIC_URL: ${PUBLIC_URL:-http://127.0.0.1:3190}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+    volumes:
+      - ./secrets/db-delivery:/run/waypoint/db-delivery:ro
+      - ./secrets/mail-key:/run/waypoint/mail-key:ro
+      - ./secrets/google-client-secret:/run/waypoint/google-client-secret:ro
+    depends_on: { migrate: { condition: service_completed_successfully } }
+
+  backup:
+    image: postgres:16-alpine
+    user: "1000:1000"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    restart: unless-stopped
+    networks: [data]
+    command: ["sh", "/backup.sh"]
+    volumes:
+      - ./scripts/backup.sh:/backup.sh:ro
+      - ./secrets/db-backup:/run/waypoint/db-backup:ro
+      - ./files:/files:ro
+      - ./backups:/backups
+    depends_on: { migrate: { condition: service_completed_successfully } }
+    logging: { driver: json-file, options: { max-size: "1m", max-file: "2" } }
+
+networks:
+  data: { internal: true, ipam: { config: [{ subnet: 10.254.31.0/28 }] } }
+  ai: { internal: true, ipam: { config: [{ subnet: 10.254.31.16/28 }] } }
+  front: { ipam: { config: [{ subnet: 10.254.31.32/28 }] } }
+  out: { ipam: { config: [{ subnet: 10.254.31.48/28 }] } }
+  codex_out: { ipam: { config: [{ subnet: 10.254.31.64/28 }] } }
+
+volumes:
+  db:
+  codex:
